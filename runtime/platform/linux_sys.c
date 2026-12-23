@@ -555,6 +555,9 @@ static void find_cpu_temp(char *out, size_t cap) {
         if (!fgets(name, sizeof name, f)) name[0] = 0;
         fclose(f);
         name[strcspn(name, "\n")] = 0;
+        // Never the GPU's: it is not the CPU's temperature, and on the BC-250 reading it is an SMU message
+        // (plat_gpu_no_smu), which the fallback would send where k10temp is not loaded.
+        if (!strcmp(name, "amdgpu")) continue;
         int cpu = !strcmp(name, "k10temp") || !strcmp(name, "coretemp") || !strcmp(name, "zenpower");
         snprintf(path, sizeof path, "/sys/class/hwmon/%s/temp1_input", e->d_name);
         if ((cpu || !out[0]) && plat_file_exists(path)) snprintf(out, cap, "%s", path);

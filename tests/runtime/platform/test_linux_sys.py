@@ -107,6 +107,22 @@ int main(int argc, char **argv) {
 """
 
 
+TEMP_HARNESS = r"""
+#include <dirent.h>
+#include <stdio.h>
+#include <string.h>
+#include <unistd.h>
+static int plat_file_exists(const char *p) { return access(p, F_OK) == 0; }
+#include "temp.inc"
+int main(void) {
+    char p[256];
+    find_cpu_temp(p, sizeof p);
+    printf("%s\n", p[0] ? p : "none");
+    return 0;
+}
+"""
+
+
 def write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
@@ -190,6 +206,15 @@ def test_load_gpu_is_the_busiest_card_with_gpu_busy_percent(exe: Path) -> None:
 
 def test_cpu_temperature_from_the_cpus_sensor(exe: Path) -> None:
     assert run(exe, "temp") == "hwmon2/temp1_input"
+
+
+def test_cpu_temperature_never_from_the_gpus_sensor(tmp_path: Path) -> None:
+    # no k10temp, so the fallback takes the first sensor: amdgpu's is an SMU message on the BC-250
+    write(tmp_path / "hwmon" / "hwmon0" / "name", "amdgpu\n")
+    write(tmp_path / "hwmon" / "hwmon0" / "temp1_input", "45000\n")
+    cut = srccut.function(SOURCE, "static void find_cpu_temp(").replace('"/sys/class/hwmon', f'"{tmp_path}/hwmon')
+    exe = srccut.build(tmp_path, TEMP_HARNESS, {"temp.inc": cut}, flags=("-std=gnu11", "-Wall", "-Werror"))
+    assert run(exe, "temp") == "none"
 
 
 def test_threads_with_their_names_and_cpu_time(exe: Path) -> None:

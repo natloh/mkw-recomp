@@ -1,0 +1,227 @@
+name: Sync Upstream Release & Build BC-250
+
+# Every 6 hours: main is rebased onto adriadam10/mkw-recomp's main (this file stays the one commit on top), and when
+# upstream has a release with no <tag>-bc250 release here, bc250 is rebased onto that tag, tested, built as a Linux
+# x86-64 AppImage (-march=znver2) and released. A release that failed to build is tried again on the next run, from
+# whatever bc250 holds by then. By hand, "revision" 2 publishes <tag>-bc250.2: newer bc250 commits, same upstream tag.
+#
+# Needs the SYNC_PAT secret (this repository only; Contents, Actions and Workflows read and write). Upstream's own
+# workflows are disabled here (Actions tab), release.yml above all: it would answer a v* tag with a draft of its own.
+on:
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Publish <tag>-bc250.<revision> (empty for <tag>-bc250)
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-release-bc250
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: adriadam10/mkw-recomp
+  # vk_mem_alloc.h 3.4.0 and its sha256 (tools/build/README.md)
+  VMA_URL: https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h
+  VMA_SHA256: 8487b7995ad3b263eb73bc5b9a77d71aa69b6bef5d58a715c02d2663afd81f1a
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.release.outputs.build }}
+      tag: ${{ steps.release.outputs.tag }}
+      upstream_tag: ${{ steps.release.outputs.upstream_tag }}
+      sha: ${{ steps.release.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_PAT }}
+      - name: Upstream's commits and tags
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --tags upstream main
+      - name: main follows upstream's main
+        run: |
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "main is up to date."
+          elif git rebase upstream/main; then
+            git push --force-with-lease origin HEAD:main
+          else
+            git diff --name-only --diff-filter=U
+            git diff
+            git rebase --abort
+            echo "::error::main does not rebase onto upstream/main; resolve by hand."
+            exit 1
+          fi
+      - name: bc250 onto the latest upstream release
+        id: release
+        env:
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+          REVISION: ${{ inputs.revision }}
+        run: |
+          upstream_tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          [[ $upstream_tag =~ ^v[0-9]+(\.[0-9]+)+$ ]] || { echo "::error::unexpected release tag '$upstream_tag'"; exit 1; }
+          [[ $REVISION =~ ^[0-9]*$ ]] || { echo "::error::revision must be a number"; exit 1; }
+          tag="$upstream_tag-bc250${REVISION:+.$REVISION}"
+          echo "upstream_tag=$upstream_tag" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          # a failed lookup other than "not found" must not look like a missing release
+          if out=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" 2>&1); then
+            echo "$tag is already released."
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          elif [[ $out != *"HTTP 404"* ]]; then
+            echo "$out"; exit 1
+          fi
+
+          git checkout -B bc250 origin/bc250
+          old=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-bc250*' bc250)
+          echo "bc250 is on $old, the latest release is $upstream_tag."
+          if [[ $old != "$upstream_tag" ]]; then
+            if ! git rebase --onto "$upstream_tag" "$old" bc250; then
+              echo "::group::Conflicts"
+              git diff --name-only --diff-filter=U
+              git diff
+              echo "::endgroup::"
+              git rebase --abort
+              echo "::error::bc250 does not rebase from $old onto $upstream_tag; resolve by hand and push bc250."
+              exit 1
+            fi
+            git push --force-with-lease origin bc250
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - name: Every setting has its row
+        run: uv run tools/git/cfg_rows.py
+      - name: Tests without the game or a GPU
+        run: uv run pytest tests -q
+      # A new file reading the GPU's sensors may send the BC-250's firmware messages that freeze the board, past the
+      # guard of plat_gpu_no_smu: look at it, guard it, then add it here.
+      - name: No unreviewed reader of the GPU's firmware sensors
+        run: |
+          known='runtime/gfx/vk/device/vk_pstate.c runtime/platform/linux_sys.c runtime/platform/platform.h runtime/probes/clk_probe.c'
+          found=$(git grep -l -E 'hwmon|gpu_busy_percent|pp_dpm|gpu_metrics|power[0-9]_(cap|average|input)' -- 'runtime/*.c' 'runtime/*.h' 'runtime/*.cpp')
+          new=$(comm -23 <(sort <<< "$found") <(tr ' ' '\n' <<< "$known" | sort))
+          if [[ -n $new ]]; then
+            echo "::error::unreviewed sensor readers: $new"
+            exit 1
+          fi
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    env:
+      TAG: ${{ needs.sync.outputs.tag }}
+    steps:
+      - name: Tools
+        run: pacman -Syu --noconfirm --needed git ccache clang lld llvm ninja make cmake pkgconf expat binutils uv python
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: ccache in the checkout, kept between runs
+        run: echo "CCACHE_DIR=$PWD/.ccache" >> "$GITHUB_ENV"
+      - uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: ccache-bc250-${{ github.run_id }}
+          restore-keys: ccache-bc250-
+      - name: The version is the release's tag (build.py takes it from git describe)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git tag -f "$TAG"
+      - name: VMA header
+        run: |
+          mkdir -p scratchpad/vma
+          curl -sSfL -o scratchpad/vma/vk_mem_alloc.h "$VMA_URL"
+          echo "$VMA_SHA256  scratchpad/vma/vk_mem_alloc.h" | sha256sum -c -
+      - uses: actions/cache@v6
+        with:
+          path: build/sysroot
+          key: sysroot-${{ hashFiles('tools/build/sysroot.py') }}
+      - name: Steam Runtime sysroot (glibc 2.31)
+        run: uv run tools/build/sysroot.py
+      - name: Runtime and launcher
+        run: uv run tools/build/build.py --dist --runtime-only --sysroot build/sysroot
+      - name: The BC-250 firmware guard is in the runtime
+        run: grep -a -q "power firmware is asked nothing" build/dist/linux/mkw
+      - uses: actions/cache@v6
+        with:
+          path: build/dist/dl/llvm-*
+          key: llvm-clang-bc250-${{ hashFiles('tools/build/llvm_clang.py') }}
+      - name: Setup tools
+        run: |
+          uv run tools/build/dist.py --target linux
+          test -s build/dist/linux/setup/pgo/mkw-180.profdata
+          test -s build/dist/linux/setup/pgo/mkw-190.profdata
+      - name: AppImage, runtime and checksums
+        run: |
+          ver="${TAG#v}"
+          uv run tools/build/release.py --target linux --version "$ver"
+          cp build/dist/linux/mkw "build/release/mkw-$ver-bc250-linux-x86_64"
+          cp build/dist/linux/mkwgame.id "build/release/mkwgame-$ver.id"
+          (cd build/release && sha256sum -- * > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-bc250
+          path: build/release/*
+          retention-days: 7
+
+  publish:
+    needs: [sync, test, build]
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.sync.outputs.tag }}
+      UPSTREAM_TAG: ${{ needs.sync.outputs.upstream_tag }}
+      SHA: ${{ needs.sync.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.sync.outputs.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-bc250
+          path: release
+      - name: Release
+        env:
+          # SYNC_PAT, not the job's token: the tag's commit may carry other workflow files than main's
+          GH_TOKEN: ${{ secrets.SYNC_PAT }}
+        run: |
+          git fetch --tags "https://github.com/$UPSTREAM.git"
+          {
+            echo "BC-250 build of [$UPSTREAM $UPSTREAM_TAG](https://github.com/$UPSTREAM/releases/tag/$UPSTREAM_TAG)."
+            echo "Linux x86-64, built for Zen 2. No game files: set it up with your own dump."
+            echo
+            echo "Changes on top of upstream:"
+            git log --reverse --format='- %s' "$UPSTREAM_TAG..$SHA"
+          } > notes.md
+          gh release create "$TAG" release/* --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+            --title "BC-250 $TAG" --notes-file notes.md --latest

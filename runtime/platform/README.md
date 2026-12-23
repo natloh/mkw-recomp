@@ -11,6 +11,8 @@
 | `linux_power.c` | Linux: a power profile held for the process through power-profiles-daemon's `HoldProfile` (D-Bus, `libdbus-1` loaded at run time); the daemon drops it when the process ends |
 | `linux_sys.c` | Linux: process, local IPC (Unix sockets), desktop, libraries, machine load (CPU, temperature, GPU) and desktop shortcut |
 | `win32.c`, `win32_int.h` | Windows: threads, preemption (SuspendThread), fibers, clock, locks; the header is what the `win32_*.c` parts share, and gives `core/diag/prof_win.c` the thread walk of `win32_load.c` |
+| `linux_sys.c` | Linux: process, local IPC (Unix sockets), desktop, libraries (`plat_code_lock` keeps their used code in RAM, `plat_code_load` reads all of it), machine load (CPU, temperature, GPU) and desktop shortcut |
+| `win32.c`, `win32_int.h` | Windows: threads, preemption (SuspendThread), fibers, clock, locks; the header is what the `win32_*.c` parts share |
 | `win32_fs.c` | Windows: files and file system (UTF-16 paths) |
 | `win32_mem.c` | Windows: virtual memory and write watching (`MEM_WRITE_WATCH`) |
 | `plat_jmp.h`, `win32_jmp.c` | Non-local jumps (a guest thread's exit, a guest longjmp into a live setjmp owner): on Windows our own `plat_setjmp`/`plat_longjmp` instead of ucrtbase's, whose `longjmp` fast-failed with 0xC0000409/0xD at the first thread exit on some Windows 11 machines; glibc's on Linux |

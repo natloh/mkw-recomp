@@ -571,6 +571,15 @@ void plat_lib_read_ahead(const void *code);
 // Request huge pages within the first bytes of the segment that contains code (Linux, before the library runs).
 // Returns the remapped byte count, 0 if none. The kernel decides how much of it gets huge pages.
 uint64_t plat_code_huge(const void *code, uint64_t bytes);
+// The code and constants of the program and every library loaded now (their read-only segments) stay in RAM from their
+// first use on; the kernel otherwise drops the pages it finds idle and reads them from the disk again at their next use.
+// The bytes of address space covered (the RAM is only what has been used); 0 with why when the system refuses or cannot
+// (Windows, for now).
+uint64_t plat_code_lock(char *why, size_t n);
+// Reads all of that code and those constants of the program or library that holds address in, so that its first use does
+// not wait for the disk either; on the calling thread, seconds from a slow disk. The bytes read; 0 where the platform
+// cannot (Windows, for now).
+uint64_t plat_code_load(const void *in);
 
 // ---- power profile: the system's power profile ("performance", "power-saver") held while the process runs, released
 // when it ends (Linux: power-profiles-daemon's HoldProfile, linux_power.c). 1 when held; why gets the daemon and its

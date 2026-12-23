@@ -728,6 +728,9 @@ static void read_ahead_main(void *arg) {
 void plat_lib_read_ahead(const void *code) { plat_thread_spawn(read_ahead_main, (void *)(uintptr_t)code, "read ahead", 0); }
 uint64_t plat_code_huge(const void *code, uint64_t bytes) { (void)code, (void)bytes; return 0; }   // needs a privilege
 
+uint64_t plat_code_lock(char *why, size_t n) { return snprintf(why, n, "Linux only"), 0; }
+uint64_t plat_code_load(const void *in) { return (void)in, 0; }
+
 // No documented call holds the system's power mode for a process and drops it when the process ends; changing the
 // mode by hand would outlive a crash. The process opts out of power throttling (EcoQoS) instead (win32.c).
 int plat_power_hold(const char *profile, const char *reason, const char *app, char *why, size_t n) {

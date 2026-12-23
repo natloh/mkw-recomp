@@ -21,7 +21,7 @@ HARNESS = r"""
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-typedef struct { uint64_t lo, hi, fence, part; void *pool; uint8_t *mbase, *base; void *lazy; uint8_t merge; uint64_t pad[4]; } SRange;
+typedef struct { uint64_t lo, hi, fence, part; void *pool; uint8_t *mbase, *base; void *lazy; uint8_t merge, taken; uint64_t pad[4]; } SRange;
 static SRange *spend, *snew;
 static int nspend, cspend, nsnew, csnew, n_want, n_mbase, knob = 1;
 #define rt_knob(name, def) knob
@@ -60,6 +60,15 @@ int main(int argc, char **argv) {
             if (spend_next(0, 4096, 4097) != 0) return 2;   // earlier entries survive growth
         }
         return 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "twin")) {   // two writes of one range and fence, the second one taken
+        note(4096, 512, 7), note(4096, 512, 7);
+        spend_take_locked();
+        spend[0].part = 1, spend[1].part = 2, spend[1].taken = 1;
+        spend_remove(4096, 4608);
+        if (nspend != 1 || spend[0].part != 1) return 1;
+        spend_remove(4096, 4608);   // none taken: the oldest
+        return nspend ? 2 : 0;
     }
     if (argc > 1 && !strcmp(argv[1], "bench")) {
         for (int i = 0; i < 850; i++) note(0x4200000000ull + (uint64_t)i * 4096, 4096, 1);
@@ -123,6 +132,10 @@ def test_every_answer_is_the_plain_loops(exe: Path) -> None:
 
 def test_unused_lanes_are_initialized_on_growth(exe: Path) -> None:
     assert srccut.run(exe, "tail").returncode == 0
+
+
+def test_a_write_back_removes_the_entry_it_took(exe: Path) -> None:
+    assert srccut.run(exe, "twin").returncode == 0
 
 
 def test_bench_runs(exe: Path) -> None:

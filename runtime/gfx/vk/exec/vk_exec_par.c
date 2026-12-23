@@ -149,6 +149,8 @@ static struct {
     uint64_t t_walk, ch0_draws, ch0_pub_ns, ch0_rdy_ns;
     int wdraws;           // the walk's draws so far
     int precheck;         // MKW_REPLAY_PAR_PRECHECK (default 1)
+    int by_chunk, by_chunk_now;   // MKW_REPLAY_PAR_CHECK_BY_CHUNK (the switch; this submission's walk)
+    int join;             // MKW_REPLAY_PAR_JOIN
     int inpass;           // MKW_REPLAY_PAR_INPASS (default 1): those cuts made
     int threads_a, threads_now;   // MKW_REPLAY_PAR_THREADS_B: chunk threads in the A blocks, and this job's
     int inpass_one;       // MKW_REPLAY_PAR_INPASS_ONE: a pass cut at the chunk's draws, not twice them (knob)
@@ -374,7 +376,7 @@ static int prescan(const Pos *from, const uint64_t *handles, int n, int *nupd, i
     Pos p = *from;
     *nupd = *ncond = *nqueue = 0;
     P.pre_draws = 0;
-    int pre = P.precheck;
+    int pre = P.precheck && !P.by_chunk_now;   // (by chunk: the walk notes them, publish checks each chunk's)
     while (settle_fast(&p, handles, n)) {
         const op_hdr *h = p.h;
         uint32_t op = h->op;
@@ -664,8 +666,8 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
     if (!P.ew_now) vk_exec_early_begin(ex0->fence);   // MKW_EARLY_PART: what the submission writes, by position
     P.ndimg = P.dimg_over = 0, P.wdimg = P.dc_img = VK_NULL_HANDLE, P.wdlayers = P.dc_left = 0;
     P.wq.n = 0, P.wq.cur = 0;   // as the serial replay's, per submission (vk_exec_record)
-    if (!P.pipe_now) tid_reset();   // (with it, prescan noted and checked them all)
-    if (P.precheck && !P.pipe_now)
+    if (!P.pipe_now || P.by_chunk_now) tid_reset();   // (with PIPE, prescan noted and checked them all)
+    if (P.precheck && (!P.pipe_now || P.by_chunk_now))
         for (int s = 0; s < NVN_BIND_STAGES; s++) tid_note(ex0->tex[s], 128);
     Pos p = {0, 0, nvn_op_first(handles[0]), {0}};
     chunk_add(&p, w);
@@ -709,7 +711,7 @@ static int plan(const VkExec *ex0, const uint64_t *handles, int n, int C) {
         }
         case OP_BIND_TEX: {
             const p_bind_handles *b = a;
-            if (P.precheck && !P.pipe_now) tid_note(b->h, b->n < 0 ? 0 : b->n > 32 ? 32 : b->n);
+            if (P.precheck && (!P.pipe_now || P.by_chunk_now)) tid_note(b->h, b->n < 0 ? 0 : b->n > 32 ? 32 : b->n);
             if ((uint32_t)b->stage < NVN_BIND_STAGES) plan_bind_handles(w->tex[b->stage], 128, b);
             w->tex_serial++;
             break;
@@ -1217,6 +1219,14 @@ static void setup(void) {
     // to the threads, and sent when ready, as soon as the walk is past its end (publish).
     P.pipe = rt_knob("REPLAY_PAR_PIPE", "1");
     P.ew = rt_knob("EARLY_WALK", "1");   // (early_walk)
+    // MKW_REPLAY_PAR_CHECK_BY_CHUNK (default 0; "ab"): with PIPE and no serial head, each chunk's texture slots are
+    // checked as publish hands it out, not all of the submission's before the walk. MKW_REPLAY_PAR_JOIN (default 0;
+    // "ab"): with PIPE, the replay thread records chunks too once its walk has ended. From exploitizm/mkw-pit-stop
+    // 03d049e7 (MIT): with no head, on a PS5 (Zen 2) the replay went 20.1 -> 16.6 ms a frame (18/11/2026); on the
+    // desktop the check by chunk held tex_lock while the threads recorded (lk62, 16/11/2026). Not measured on a
+    // BC-250, so both are off.
+    P.by_chunk = rt_knob("REPLAY_PAR_CHECK_BY_CHUNK", "0");
+    P.join = rt_knob("REPLAY_PAR_JOIN", "0");
     // draws of the serial head (with PIPE and threads); 0: none; "ab[:N]": N in the A blocks, none in the B blocks
     e = cfg_get("MKW_REPLAY_PAR_HEAD");
     P.head_ab = e && !strncmp(e, "ab", 2);
@@ -1329,7 +1339,7 @@ static void send_ready(int wait) {
 
 static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
     if (P.walk_diag && !P.mode) {   // the walk alone
-        P.pipe_now = 0;
+        P.pipe_now = P.by_chunk_now = 0;
         uint64_t t0 = kern_now_ns();
         plan(ex, handles, n, 256);
         P.n_draws += (uint64_t)P.plan_draws;
@@ -1356,11 +1366,12 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
     // the diagnoses that pick the chunks' order need them all first
     P.pipe_now = RT_KNOB_ON(P.pipe) && !P.reverse && !P.norder;
     P.head_now = P.pipe_now && P.threads && P.head_draws > 0 && !(P.head_ab && rt_ab()), P.head_at = -1;
+    P.by_chunk_now = P.pipe_now && !P.head_now && RT_KNOB_ON(P.by_chunk);
     if (P.pipe_now && !P.head_now) {
         int nupd, ncond, nq;
         uint64_t ps0 = kern_now_ns();
         tid_reset();
-        if (P.precheck)
+        if (P.precheck && !P.by_chunk_now)
             for (int s = 0; s < NVN_BIND_STAGES; s++) tid_note(ex->tex[s], 128);
         Pos p0 = {0, 0, nvn_op_first(handles[0]), {0}};
         if (!prescan(&p0, handles, n, &nupd, &ncond, &nq)) return 0;
@@ -1368,7 +1379,7 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
         cost_begin(P.pre_draws, 0);   // MKW_REPLAY_PAR_COST (without a head the chunks start at the first op)
         // Every slot checked here in one batch before plan() hands out chunk 0 (at ~0.05 ms), so workers start
         // recording immediately during plan() without contending on tex_lock.
-        if (P.precheck) precheck();
+        if (P.precheck && !P.by_chunk_now) precheck();
         if (nupd > P.cupd && !(P.upd = realloc(P.upd, sizeof *P.upd * (size_t)(P.cupd = nupd + 1024))))
             rt_fatal("vk: out of memory (replay chunks)");
         if (ncond > P.ccond && !(P.cond = realloc(P.cond, sizeof *P.cond * (size_t)(P.ccond = ncond + 64))))
@@ -1401,7 +1412,7 @@ static int par_run(VkExec *ex, const uint64_t *handles, int n, int diag) {
     // order as they are ready. Taking a chunk too, it sent the ready ones only after recording its own (a 384-768 draw
     // one, 3-4 ms): first send 4.6 ms after the chunks began against 1.3, the GPU starting 7-12 ms after the game's last
     // submit against 2-4 serial (pp60a, 16/11/2026).
-    if (!P.pipe_now || !P.threads) take_chunks(0, P.gen);
+    if (!P.pipe_now || !P.threads || RT_KNOB_ON(P.join)) take_chunks(0, P.gen);
     send_ready(1);
     uint64_t t2 = kern_now_ns();
     for (int k = 0; k < P.nch && k < CH_STAT; k++) {   // ops and draws; the last chunk runs to the walk's end

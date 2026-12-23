@@ -10,6 +10,9 @@ frame series (measured time, real period, game time per frame):
 - the cap (out of a race: 30 fps) and the 120 Hz step counts.
 - one 86 ms frame among 19 ms frames stays on an interval the game still chooses (1 or 2). It must not lock
   20 fps. 35 ms frames, which miss 30 fps, still drop to 20.
+- MKW_DYN_FPS's rule (fps_dyn_*): behind a pacer held to one period the game keeps full speed from 20 to 60 fps
+  with 1-3 steps, slows below 20, and takes 2 at most out of a race (cases from exploitizm/mkw-pit-stop
+  152b1838, MIT).
 
 Usage: uv run pytest tests/runtime/core/boot/test_fps_auto.py
 """
@@ -27,6 +30,7 @@ SOURCE = ROOT / "runtime/core/boot/fps_auto.c"
 HOST_H = ROOT / "runtime/core/base/host.h"
 
 HARNESS = r"""
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -53,6 +57,25 @@ static int run_clocked(int n, const double by_iv[5]) {
         fps_auto_step(&a, ms, real, game);
     }
     return a.iv;
+}
+
+// MKW_DYN_FPS: frames of ms each (+-j alternating) behind a pacer held to one period; each frame's steps come from
+// the debt the presents before it left (one frame late, as the game runs ahead of the present). Prints the game
+// speed after a settling second, in thousandths, and the most steps a frame took.
+static void dyn(double ms, double j, int hi) {
+    const int64_t period = 1000000000ll / 60;
+    int64_t acc = 0, game = 0, real = 0;
+    int pending = 1, most = 0;
+    for (int i = 0; i < 1260; i++) {
+        double m = ms + (i & 1 ? j : -j);
+        int64_t elapsed = (int64_t)(m * 1e6) > period ? (int64_t)(m * 1e6) : period;
+        int next = fps_dyn_interval(acc, period, 1, hi);
+        fps_dyn_present(&acc, elapsed, pending, period);
+        if (i >= 60) game += pending * period, real += elapsed;
+        if (pending > most) most = pending;
+        pending = next;
+    }
+    printf("%d %d\n", (int)(game * 1000 / real), most);
 }
 
 int main(int argc, char **argv) {
@@ -107,6 +130,7 @@ int main(int argc, char **argv) {
         }
         printf("%d %d\n", before, worst);
     }
+    if (!strcmp(s, "dyn")) dyn(atof(argv[2]), atof(argv[3]), atoi(argv[4]));
     if (!strcmp(s, "miss30")) {   // 35 ms misses a 33.3 ms slot: still 20 fps
         printf("%d\n", run(400, 35));
     }
@@ -178,3 +202,17 @@ def test_frames_that_miss_30_fps_still_drop(exe: Path) -> None:
 def test_slow_from_the_start_still_reaches_15_fps(exe: Path) -> None:
     iv, changes = out(exe, "startup")
     assert iv == 4 and changes <= 1
+
+
+@pytest.mark.parametrize(("ms", "jitter", "hi", "speed", "steps"), [
+    (10, 1, 3, (990, 1010), 1),   # faster than 60
+    (20, 2, 3, (980, 1020), 2),   # 50 fps
+    (25, 3, 3, (980, 1020), 2),
+    (36, 3, 3, (980, 1020), 3),
+    (48, 2, 3, (980, 1020), 3),
+    (70, 2, 3, (700, 730), 3),    # below 20 fps the race slows
+    (36, 3, 2, (910, 950), 2),    # out of a race
+])  # fmt: skip
+def test_dynamic_rate_keeps_full_speed(exe: Path, ms: int, jitter: int, hi: int, speed: tuple, steps: int) -> None:
+    got, most = out(exe, "dyn", str(ms), str(jitter), str(hi))
+    assert speed[0] <= got <= speed[1] and most == steps

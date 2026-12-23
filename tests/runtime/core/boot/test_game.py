@@ -13,6 +13,9 @@ game, the settings and the race state:
 - MKW_FPS over 60, "monitor" and "unlimited" (1.9.0): which start a free frame rate, and the most images a second each
   allows, live; 60 while a plugin holds the hacks' lock; nothing asked of a game that is not loaded (start screen).
 - frame_step_present: the game clock in 60 Hz ticks whatever the step rate.
+- MKW_DYN_FPS: with MKW_FPS auto or 60 the steps follow how late the presents are, 3 at most in a race and 2
+  outside one, and the pacer holds one period; 30, game, frame generation, the turbo, a plugin's lock and movies
+  set it aside.
 - frame_ab_clock_us: without MKW_SEQ_UNTIL the A/B blocks count from the first race frame (#590).
 
 Usage: uv run pytest tests/runtime/core/boot/test_game.py
@@ -28,6 +31,7 @@ import srccut
 
 ROOT = Path(__file__).resolve().parents[4]
 SOURCE = ROOT / "runtime/core/boot/game.c"
+RULE = ROOT / "runtime/core/boot/fps_auto.c"
 
 HARNESS = r"""
 #include <assert.h>
@@ -64,18 +68,20 @@ static void rt_log(const char *fmt, ...) { (void)fmt; }
 static const char *ini_fps = "auto", *ini_framegen = "off", *logic = NULL, *seq = NULL;
 static int logic_from_env, lan, logic_tt, locked, in_race, time_trial, movie, opening, auto_iv = 1;
 static uint64_t now_ns, seq_us;
+static int dyn_setting, turbo = 1;
+static double turbo_speed(void) { return turbo; }
+static uint64_t gfx_vsync_tick_ns(void) { return 16666667; }
 static const char *cfg_get(const char *k) {
     return !strcmp(k, "MKW_LOGIC_HZ") ? logic : !strcmp(k, "MKW_SEQ_UNTIL") ? seq : NULL;
 }
 static const char *cfg_value(const char *k) { return !strcmp(k, "MKW_FPS") ? ini_fps : ini_framegen; }
 static int cfg_from_env(const char *k) { (void)k; return logic_from_env; }
-static int cfg_bool(const char *k) { (void)k; return lan; }
+static int cfg_bool(const char *k) { return !strcmp(k, "MKW_DYN_FPS") ? dyn_setting : lan; }
 static int rt_knob(const char *k, const char *d) { return strcmp(k, "LOGIC_HZ_TT") ? atoi(d) : logic_tt; }
 static int hacks_locked(void) { return locked; }
 static int race_scene_on(void) { return in_race; }
 static int countdown;
 static int race_countdown(void) { return countdown; }
-static double turbo_speed(void) { return 1; }
 // patches.c: the image's game time and the steps it takes
 static double frame_free_image(int *console);
 static double game_s;
@@ -93,6 +99,7 @@ static int vk_fg_wanted(void) { return strcmp(ini_framegen, "off") != 0; }   // 
 static int auto_interval(uint64_t obj) { (void)obj; return auto_iv; }   // fps_auto.c's controller, tested on its own
 
 #include "defines.inc"
+#include "dyn_rule.inc"
 #include "clock.inc"
 #include "logic.inc"
 #include "fps_setting.inc"
@@ -100,6 +107,7 @@ static int auto_interval(uint64_t obj) { (void)obj; return auto_iv; }   // fps_a
 #include "fixed.inc"
 #include "auto_want.inc"
 #include "menu_want.inc"
+#include "dyn.inc"
 #include "update.inc"
 #include "ab.inc"
 
@@ -141,6 +149,43 @@ static void update(void) {
     frame("15", 0, 0, 7);                // a plugin's lock: auto whatever MKW_FPS says
     locked = 0;
     frame("game", 1, 1, 7);              // the game's own fixed value untouched
+    puts("ok");
+}
+
+static void present(int ms, int interval) {
+    now_ns += (uint64_t)ms * 1000000u;
+    frame_step_present(now_ns, interval);
+}
+
+static void dynamic(void) {
+    dyn_setting = 1, in_race = 1, now_ns = 1000000000;
+    frame("auto", 0, 1, 1);              // on time: one step
+    assert(frame_dyn_interval() == 1);
+    present(17, 1), present(17, 1);
+    frame("auto", 0, 1, 1);
+    present(40, 1);                      // 23 ms behind
+    frame("auto", 0, 2, 2);
+    present(200, 2);                     // a hitch: 3 steps at most
+    frame("60", 0, 3, 3);
+    in_race = 0;
+    frame("auto", 0, 2, 2);              // outside a race 2 at most
+    in_race = 1;
+    frame("30", 0, 2, 2);                // 30 is the player's choice
+    assert(frame_dyn_interval() == 0);
+    frame("auto", 0, 1, 1);              // on again, the debt forgotten
+    ini_framegen = "auto", auto_iv = 2;
+    frame("auto", 0, 2, 2);              // frame generation: the controller's interval
+    ini_framegen = "off", auto_iv = 1, locked = 1;
+    frame("60", 0, 0, 7);                // a plugin's lock: auto
+    locked = 0, turbo = 2;
+    frame("auto", 0, 0, 7);
+    turbo = 1, movie = 1;
+    frame("auto", 0, 0, 7);
+    movie = 0;
+    frame("game", 0, 0, 7);
+    dyn_setting = 0;
+    frame("auto", 0, 0, 7);
+    assert(frame_dyn_interval() == 0);
     puts("ok");
 }
 
@@ -292,6 +337,7 @@ static void ab_clock(void) {
 
 int main(int argc, char **argv) {
     if (!strcmp(argv[1], "update")) update();
+    if (!strcmp(argv[1], "dyn")) dynamic();
     if (!strcmp(argv[1], "logic")) logic_rate();
     if (!strcmp(argv[1], "rates")) rates();
     if (!strcmp(argv[1], "fps120")) fps120_menu();
@@ -311,9 +357,11 @@ def exe(tmp_path_factory: pytest.TempPathFactory) -> Path:
         "logic.inc": srccut.between(SOURCE, "static int hz, hz_tt, fps_free", "// MKW_FPS in effect"),
         "fps_setting.inc": srccut.function(SOURCE, "static const char *fps_setting("),
         "present.inc": srccut.between(SOURCE, "static _Atomic int last_interval", "// MKW_FRAME_TRACE"),
+        "dyn_rule.inc": "#define DYN_LIMIT" + RULE.read_text(encoding="utf-8").split("#define DYN_LIMIT", 1)[1],
+        "dyn.inc": srccut.between(SOURCE, "static int dyn_on(", "// The game thread, once per frame"),
         "fixed.inc": srccut.function(SOURCE, "static int fixed_interval("),
         "auto_want.inc": srccut.function(SOURCE, "static int auto_want("),
-        "menu_want.inc": srccut.between(SOURCE, "#define MENU_LATE_S", "// The game thread, once per frame"),
+        "menu_want.inc": srccut.between(SOURCE, "#define MENU_LATE_S", "// MKW_DYN_FPS in effect"),
         "update.inc": srccut.function(SOURCE, "static void host_frame_update("),
         "ab.inc": srccut.function(SOURCE, "int64_t frame_ab_clock_us("),
     }
@@ -329,6 +377,11 @@ def test_frame_update_intervals(exe: Path) -> None:
 
 def test_fps_rates_above_60(exe: Path) -> None:
     r = srccut.run(exe, "rates")
+    assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr
+
+
+def test_dynamic_frame_rate(exe: Path) -> None:
+    r = srccut.run(exe, "dyn")
     assert r.returncode == 0 and r.stdout == "ok\n", r.stdout + r.stderr
 
 

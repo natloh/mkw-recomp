@@ -403,6 +403,11 @@ extern volatile uint64_t nvn_timestamp_last; // nvn_ext.c: the counter timestamp
 void frame_step_present(uint64_t display_ns, int interval); // nvnQueuePresentTexture: the frame's display time and
                                                            // present interval (vsync ticks of MKW_LOGIC_HZ)
 int frame_present_interval(void);   // the interval of the game's last present (1-8), any thread: frame generation's rate
+// MKW_DYN_FPS (fps_auto.c, game.c): acc (ns the presents run behind the game time they showed) after one present of
+// `steps` game steps that came elapsed_ns after the last; the next frame's steps from it, within lo..hi
+void fps_dyn_present(int64_t *acc, int64_t elapsed_ns, int steps, int64_t period_ns);
+int fps_dyn_interval(int64_t acc, int64_t period_ns, int lo, int hi);
+int frame_dyn_interval(void);   // game.c: the pacer's interval while MKW_DYN_FPS picks the steps, 0 when it does not
 // MKW_FPS=auto (fps_auto.c): the present interval from each frame's measured time, with hysteresis: in vsync ticks of
 // hz (MKW_LOGIC_HZ; 0 is 60), 1 to FPS_AUTO_MAX * hz / 60 (15 fps at any rate)
 #define FPS_AUTO_MAX 4
@@ -429,11 +434,6 @@ void fps_auto_reset(FpsAuto *a);   // interval 1, no history
 void fps_auto_cap(FpsAuto *a, int cap);   // the slowest interval in use now (out of a race: 30 fps), 0 none
 // A frame's game measure, real period and game time (below 0: not known, its interval's) in, the interval to use out
 int fps_auto_step(FpsAuto *a, double measured_ms, double real_ms, double game_ms);
-// MKW_DYN_FPS (fps_auto.c, game.c): acc (ns the presents run behind the game time they showed) after one present of
-// `steps` game steps that came elapsed_ns after the last; the next frame's steps from it, within lo..hi
-void fps_dyn_present(int64_t *acc, int64_t elapsed_ns, int steps, int64_t period_ns);
-int fps_dyn_interval(int64_t acc, int64_t period_ns, int lo, int hi);
-int frame_dyn_interval(void);   // game.c: the pacer's interval while MKW_DYN_FPS picks the steps, 0 when it does not
 int probe_discord(void);                                   // discord_probe.c: Rich Presence against the local Discord
 int probe_dsu(void);                                       // dsu_probe.c: the DSU motion client against a fake server
 int probe_pads(void);                                      // pads_probe.c: players and their gamepads, traded (virtual gamepads)

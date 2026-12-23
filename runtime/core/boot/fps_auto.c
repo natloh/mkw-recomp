@@ -10,6 +10,7 @@
 #include <string.h>
 
 #include "host.h"
+#include <stdint.h>   // after host.h: the tests and tools/run/fps_auto_ab.py build what follows it
 
 #define UP_FRAMES 8
 #define DOWN_MARGIN 0.85   // lat4: race frames of 25-40 ms moved it 2 <-> 3 every few seconds with 0.92 over 1 s

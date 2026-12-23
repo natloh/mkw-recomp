@@ -57,6 +57,7 @@ static const CfgRow rows[] = {
     S("GPU_INDEX", "display", "", NULL, RESTART),
     S("PERF_OVERLAY", "display", "off", "off|fps|full", LIVE),
     S("FPS", "display", "auto", "auto|game|60|30|20|15", LIVE),
+    S("DYN_FPS", NULL, "1", "0|1", LIVE),   // core/boot/game.c: 1-3 game steps a frame with FPS auto or 60
     S("LOGIC_HZ", "display", "60", "60|120|144|240", RESTART),
     S("LOW_LATENCY", "display", "1", "0|1", LIVE),
     // Linux: the "performance" power profile held while the game runs (core/boot/power_hold.c, #1081)

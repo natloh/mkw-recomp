@@ -129,6 +129,7 @@ GPL ones and from those without a license, only ideas.
 | [Mesa environment variables](https://docs.mesa3d.org/envvars.html) | MIT (docs) | RADV RGP capture: `MESA_VK_TRACE=rgp`, `MESA_VK_TRACE_TRIGGER`, `MESA_VK_TRACE_FRAME` |
 | [Switchbrew](https://switchbrew.org/w/index.php?title=Category%3AServices) | CC BY-SA | The "Switch 2: GSV / VI2 / Host1x / Nvkernel services" pages and the `[S2]` commands of `appletOE`. Only needed if something of the translated SDK calls them |
 | [Axiom4912/Axiom](https://github.com/Axiom4912/Axiom), [hffgzktbcc-blip/ounce-core](https://github.com/hffgzktbcc-blip/ounce-core) | — / MIT | Discarded: a README without code; a research runtime that only runs Switch 1 homebrew |
+| [exploitizm/mkw-pit-stop](https://github.com/exploitizm/mkw-pit-stop), commits `03d049e7585e08a1021d81d1ccd8519bf880b51f` and `152b1838256dadc55e8a872c67b6e17fc2af7e81` | MIT | The PS5 port's `MKW_REPLAY_PAR_CHECK_BY_CHUNK` and `MKW_REPLAY_PAR_JOIN` (`gfx/vk/exec/vk_exec_par.c`), and dynamic frame rate `MKW_DYN_FPS` (`core/boot/game.c`, `fps_auto.c`, `gfx/nvn/api/nvn_api_obj.c`) with its test cases |
 
 ### Reference copies (`scratchpad/ext/`, cloned again when missing)
 

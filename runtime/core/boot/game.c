@@ -12,7 +12,8 @@
 // non-zero value skips it too and keeps the interval in [+0x214] as it is (main+0x3aa034), so 20 and 15 fps (3 and 4)
 // need no patch: both words are written before each call. MKW_FPS: auto (the game's own choice while it holds 30 fps,
 // fps_auto.c's 3 or 4 below that in a race; auto_want), 60, 30, 20, 15, or game (the game's own choice, 1-2: the
-// console's, for A/B).
+// console's, for A/B). MKW_DYN_FPS (mkw.ini, on) replaces the choice of auto and 60 with 1-3 steps a frame from how far
+// the presents ran behind the game clock (dyn_want), over a pacer held to one period.
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,8 +172,37 @@ static _Atomic int last_interval = 1;
 
 int frame_present_interval(void) { return atomic_load_explicit(&last_interval, memory_order_relaxed); }
 
+// MKW_DYN_FPS (mkw.ini, on by default in the BC-250 build; from exploitizm/mkw-pit-stop 152b1838, MIT, whose idea is
+// a 1.0.0 IPS mod shared on Reddit). Each frame takes 1/60 to 3/60 s of game time (in MKW_LOGIC_HZ ticks; 3 only in
+// a race), from how far the presents ran behind the game time they showed (fps_auto.c fps_dyn_*). The pacer
+// meanwhile holds presents to one period (nvn_api_obj.c present_period), not the frame's own interval: paced to
+// its own, a frame at 3 would last exactly its 3 steps and the debt that chose it never come down. So a 45 fps
+// race shows 45 pictures a second at full speed (MKW_FPS=auto holds a 2-step frame 33.3 ms), with motion less
+// even than at a fixed rate; below 20 fps the race slows down.
+static _Atomic int dyn_floor;      // the pacer's interval while MKW_DYN_FPS picks the steps, 0 otherwise
+static _Atomic int64_t dyn_acc;    // ns the presents ran behind the game time (fps_dyn_present)
+static uint64_t dyn_last;          // the presenting thread: the last present's time, 0 after a stop
+uint64_t gfx_vsync_tick_ns(void);   // gfx_present.c: 1/MKW_LOGIC_HZ s, or locked to the display's refresh
+
+int frame_dyn_interval(void) { return atomic_load_explicit(&dyn_floor, memory_order_relaxed); }
+
+static void dyn_present(uint64_t display_ns, int interval) {
+    if (!atomic_load_explicit(&dyn_floor, memory_order_relaxed)) {
+        dyn_last = 0;
+        return;
+    }
+    // the picture's time: its slot, or now when the frame came after it (the pacer then presents at once)
+    uint64_t now = kern_now_ns(), t = display_ns > now ? display_ns : now;
+    if (dyn_last && t > dyn_last) {
+        int64_t acc = atomic_load_explicit(&dyn_acc, memory_order_relaxed);
+        fps_dyn_present(&acc, (int64_t)(t - dyn_last), interval > 0 ? interval : 1, (int64_t)gfx_vsync_tick_ns());
+        atomic_store_explicit(&dyn_acc, acc, memory_order_relaxed);
+    }
+    dyn_last = t;
+}
+
 void frame_step_present(uint64_t display_ns, int interval) {
-    (void)display_ns;
+    dyn_present(display_ns, interval);
     atomic_store_explicit(&last_interval, interval > 0 ? interval : 1, memory_order_relaxed);
     // interval steps of 1/N s in 60 Hz ticks; N changes on entering or leaving time trial, so the remainder restarts
     uint32_t n = (uint32_t)frame_logic_hz();
@@ -273,6 +303,28 @@ static int auto_want(uint64_t obj) {
     return iv > OUT_OF_RACE_MAX && race_scene_on() ? iv : 0;
 }
 
+// MKW_DYN_FPS in effect: with MKW_FPS auto or 60 (30 or less, or game, is the player's choice and stays), not with
+// frame generation (its factor follows a whole interval, auto_want), the turbo, or a plugin's hacks lock (auto, as
+// fps_setting). Logged when that changes.
+static int dyn_on(const char *fps) {
+    static const char *was;
+    const char *state = !cfg_bool("MKW_DYN_FPS")                    ? "off"
+                        : strcmp(fps, "auto") && strcmp(fps, "60")  ? "waits: MKW_FPS is neither auto nor 60"
+                        : strcmp(cfg_value("MKW_FRAMEGEN"), "off")  ? "waits: frame generation is on"
+                        : turbo_speed() > 1                          ? "waits: the turbo is on"
+                        : hacks_locked()                             ? "waits: a plugin holds the hacks' lock"
+                                                                     : "on: 1-3 steps a frame";
+    if (state != was) rt_log("game: dynamic frame rate %s (MKW_DYN_FPS)", state);
+    was = state;
+    return !strncmp(state, "on", 2);
+}
+
+// The steps of this frame in ticks of n Hz: 1 to 3/60 s in a race, 2/60 s at most outside one
+static int dyn_want(int n) {
+    return fps_dyn_interval(atomic_load_explicit(&dyn_acc, memory_order_relaxed), (int64_t)gfx_vsync_tick_ns(), 1,
+                            (race_scene_on() ? 3 : OUT_OF_RACE_MAX) * n / 60);
+}
+
 // The game thread, once per frame: MKW_FPS into the fixed interval, then the game's own function. saved: the game's
 // value before the first forced frame, put back with MKW_FPS=game.
 static void host_frame_update(Cpu *c) {
@@ -291,7 +343,11 @@ static void host_frame_update(Cpu *c) {
     was_movie = movie, was_opening = opening;
     // At n Hz a cup opening goes at n / 60 (the console's 1), and a movie or MKW_FPS=game at auto's (auto_want)
     int n = frame_logic_hz();
+    int dyn = !opening && !movie && dyn_on(fps);
+    atomic_store_explicit(&dyn_floor, dyn, memory_order_relaxed);   // the pacer's
+    if (!dyn) atomic_store_explicit(&dyn_acc, 0, memory_order_relaxed);
     int want = opening                       ? (n + 59) / 60
+             : dyn                           ? dyn_want(n)
              : movie || !strcmp(fps, "game") ? (n != 60 ? auto_want(c->x[0]) : 0)
              : !strcmp(fps, "auto")          ? auto_want(c->x[0])
                                              : fixed_interval(fps, n);

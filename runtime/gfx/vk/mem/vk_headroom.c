@@ -36,6 +36,8 @@ static struct {
     volatile int64_t made;     // blocks this thread brought in
     volatile int64_t other;    // device memory of 32 MiB or more other threads allocated (VMA blocks, large dedicated)
     VmaAllocation anchor[64]; // per memory type: the allocation that keeps the newest spare block from being deleted
+    VmaAllocation uma_anchor[4]; // UMA recreatable texture pool spare-block anchors (MKW_UMA_HEADROOM_BLOCKS, default 4)
+    int uma_anchor_n;
 } H;
 
 static void VKAPI_PTR on_allocate(VmaAllocator a, uint32_t type, VkDeviceMemory m, VkDeviceSize size, void *user) {
@@ -50,15 +52,21 @@ static void VKAPI_PTR on_allocate(VmaAllocator a, uint32_t type, VkDeviceMemory 
     plat_event_set(&H.ev);
 }
 
+uint32_t vk_headroom_tid(void) { return __atomic_load_n(&H.tid, __ATOMIC_ACQUIRE); }   // 0 before it runs
+
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void) {
     static const VmaDeviceMemoryCallbacks cb = {.pfnAllocate = on_allocate};
     H.on = !cfg_get("MKW_VRAM_HEADROOM") || cfg_bool("MKW_VRAM_HEADROOM");
     return H.on ? &cb : NULL;
 }
 
+static VkDeviceSize large_block_size(const VkCtx *c) {
+    return c->vma_block_size ? c->vma_block_size : (256ull << 20);   // VMA's default preferredLargeHeapBlockSize
+}
+
 static VkDeviceSize block_size(const VkCtx *c, uint32_t type) {
     VkDeviceSize heap = c->mem_props.memoryHeaps[c->mem_props.memoryTypes[type].heapIndex].size;
-    return heap <= HR_SMALL_HEAP ? heap / 8 : 256ull << 20;   // VMA's default preferredLargeHeapBlockSize
+    return heap <= HR_SMALL_HEAP ? heap / 8 : large_block_size(c);
 }
 
 // VRAM near its budget: what VMA cannot place there spills into system memory, a host-visible type on AMD and Intel,
@@ -71,7 +79,7 @@ static int vram_tight(const VkCtx *c) {
         if (c->mem_props.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT &&
             (v == VK_MAX_MEMORY_HEAPS || c->mem_props.memoryHeaps[h].size > c->mem_props.memoryHeaps[v].size))
             v = h;
-    return v < VK_MAX_MEMORY_HEAPS && b[v].budget && b[v].usage + 2 * (256ull << 20) > b[v].budget / 100 * 85;
+    return v < VK_MAX_MEMORY_HEAPS && b[v].budget && b[v].usage + 2 * large_block_size(c) > b[v].budget / 100 * 85;
 }
 
 // On a discrete GPU a host-visible type (system RAM, or VRAM behind the BAR) that does not grow in bursts is checked
@@ -100,6 +108,142 @@ static int room(const VkCtx *c, uint32_t type, VkDeviceSize block) {
 static void drop_anchor(const VkCtx *c, uint32_t type) {
     if (H.anchor[type]) vmaFreeMemory(c->vma, H.anchor[type]);
     H.anchor[type] = NULL;
+}
+
+static void drop_uma_anchor(const VkCtx *c) {
+    for (int i = 0; i < H.uma_anchor_n; i++)
+        if (H.uma_anchor[i]) vmaFreeMemory(c->vma, H.uma_anchor[i]);
+    for (int i = 0; i < 4; i++) H.uma_anchor[i] = NULL;
+    H.uma_anchor_n = 0;
+}
+
+static int uma_headroom_target(void) {
+    static int cached = -1;
+    if (cached < 0) {
+        const char *e = cfg_get("MKW_UMA_HEADROOM_BLOCKS");
+        int v = e && *e ? atoi(e) : 4;
+        if (v < 0) v = 0;
+        if (v > 4) v = 4;
+        cached = v;
+    }
+    return cached;
+}
+
+// Keep up to 4 spare 32 MiB blocks (128 MiB max; MKW_UMA_HEADROOM_BLOCKS) ready for the UMA recreatable texture pool
+// (vk_tex_image.c uma_tex_pool) on the background headroom thread so growing course textures during 2P loads never
+// stall vk replay on vkAllocateMemory. Each anchor is block/2 + 4 KiB so no two anchors can share one 32 MiB block,
+// leaving ~16 MiB immediately usable in each block. Stops one block short of the heap budget so it never forces a
+// spill into host memory, and drops all anchors on vk_headroom_drop.
+//
+// A new block is always brought in BEFORE the oldest anchor is freed. VMA's default strategy tries existing blocks
+// first (smallest free space first), so a probe of block/2 + 4 KiB lands in an existing block only when one still has
+// a hole that big: then there is room already, the probe is freed and nothing is anchored. (Freeing the oldest anchor
+// first, as ad58f7ba did, made the new anchor land straight back in the hole it left: after the boot fill no block was
+// ever made ahead again, and vk replay allocated every later pool block itself.)
+//
+// Near the heap budget the anchors give way one at a time: no new block past 85 % of it (VRAM pressure eviction
+// starts at 90 %), and the oldest anchor goes on each growth there or whenever one more block would not fit at all.
+// Dropping all four at the budget and refilling them as soon as eviction made room (89c03b4f) churned 4-block fills
+// and drops all through a 2P race, whose heap 1 sits at 90-99 % of its 4608 MiB.
+static void release_oldest_uma(const VkCtx *c) {
+    if (!H.uma_anchor_n) return;
+    vmaFreeMemory(c->vma, H.uma_anchor[0]);
+    for (int i = 1; i < H.uma_anchor_n; i++) H.uma_anchor[i - 1] = H.uma_anchor[i];
+    H.uma_anchor_n--;
+    H.uma_anchor[H.uma_anchor_n] = NULL;
+}
+
+static void top_up_uma(const VkCtx *c) {
+    int target = uma_headroom_target();
+    if (!target) {
+        drop_uma_anchor(c);
+        return;
+    }
+    uint32_t type = 0;
+    VkDeviceSize block = 0;
+    VmaPool up = vk_uma_tex_pool_handle(&type, &block);
+    if (!up || !block || type >= c->mem_props.memoryTypeCount) return;
+    VmaBudget b[VK_MAX_MEMORY_HEAPS];
+    vmaGetHeapBudgets(c->vma, b);
+    const VmaBudget *h = &b[c->mem_props.memoryTypes[type].heapIndex];
+    static volatile int64_t uma_given_back;
+    static uint32_t uma_last_blocks;
+    static VkDeviceSize uma_last_alloc;
+    VmaStatistics s = {0};
+    if (!h->budget || h->usage + block > h->budget) {   // not one more block fits: the oldest anchor goes
+        if (H.uma_anchor_n) plat_inc64(&uma_given_back);
+        release_oldest_uma(c);
+        vmaGetPoolStatistics(c->vma, up, &s);
+        uma_last_blocks = s.blockCount;
+        uma_last_alloc = s.allocationBytes;
+        return;
+    }
+    VkDeviceSize req_size = block / 2 + 4096;
+    if (req_size >= block) req_size = block / 2;
+
+    // Track pool block count and allocated bytes directly (not total free slack across fragmented older blocks).
+    // With every anchor in place, rotate only when vk replay added >= block/4 of textures or allocated pool blocks
+    // itself (then one rotation per block it had to make, up to the target).
+    vmaGetPoolStatistics(c->vma, up, &s);
+    if (s.allocationBytes < uma_last_alloc) uma_last_alloc = s.allocationBytes;
+    if (s.blockCount < uma_last_blocks) uma_last_blocks = s.blockCount;
+    int grew_blocks = (int)(s.blockCount - uma_last_blocks);
+    int grew = grew_blocks > 0 || s.allocationBytes >= uma_last_alloc + (block / 4);
+    if (h->usage + block > h->budget / 100 * 85) {   // near the budget: no new block; growth takes the oldest anchor
+        if (grew && H.uma_anchor_n) {
+            plat_inc64(&uma_given_back);
+            release_oldest_uma(c);
+            vmaGetPoolStatistics(c->vma, up, &s);
+        }
+        if (grew) {
+            uma_last_blocks = s.blockCount;
+            uma_last_alloc = s.allocationBytes;
+        }
+        return;
+    }
+    int rotations = 0;
+    if (H.uma_anchor_n >= target) {
+        if (!grew) return;
+        rotations = grew_blocks > 0 ? grew_blocks : 1;
+        if (rotations > target) rotations = target;
+    }
+
+    static volatile int32_t uma_logged;
+    static volatile int64_t uma_made, uma_rotated, uma_room;
+    while (H.uma_anchor_n < target || rotations > 0) {
+        vmaGetHeapBudgets(c->vma, b);
+        h = &b[c->mem_props.memoryTypes[type].heapIndex];
+        if (!h->budget || h->usage + block > h->budget / 100 * 85) break;
+        VkMemoryRequirements req = {.size = req_size, .alignment = 256, .memoryTypeBits = 1u << type};
+        VmaAllocationCreateInfo ai = {.pool = up};
+        VmaAllocation a;
+        int64_t before = H.made;
+        if (vmaAllocateMemory(c->vma, &req, &ai, &a, NULL) != VK_SUCCESS) break;
+        if (H.made == before) {   // an existing block still has a block/2 hole: room enough, anchor nothing
+            vmaFreeMemory(c->vma, a);
+            plat_inc64(&uma_room);
+            break;
+        }
+        int rotated = 0;
+        if (H.uma_anchor_n >= target) {   // the new block is in: the oldest anchor's half block goes to textures
+            release_oldest_uma(c);
+            rotated = 1;
+            plat_inc64(&uma_rotated);
+        }
+        if (rotations > 0) rotations--;
+        H.uma_anchor[H.uma_anchor_n++] = a;
+        int64_t n = plat_inc64(&uma_made);
+        if (plat_inc32(&uma_logged) <= 32)
+            rt_log("vk: headroom: a %.0f MiB UMA texture pool block of memory type %u allocated ahead%s "
+                   "(%d/%d anchors, %.1f MiB each; %lld uma, %lld rotations, %lld room checks, %lld given back near "
+                   "the budget, %lld total)",
+                   (double)block / 1048576.0, type, rotated ? " (rotation)" : "", H.uma_anchor_n, target,
+                   (double)req_size / 1048576.0, (long long)n, (long long)uma_rotated, (long long)uma_room,
+                   (long long)uma_given_back, (long long)H.made);
+    }
+    vmaGetPoolStatistics(c->vma, up, &s);
+    uma_last_blocks = s.blockCount;
+    uma_last_alloc = s.allocationBytes;
 }
 
 static void top_up(const VkCtx *c, uint32_t type) {
@@ -143,11 +287,16 @@ static void headroom_main(void *arg) {
         const VkCtx *c = H.stop ? NULL : vk_ctx();
         for (uint32_t t = 0; c && t < c->mem_props.memoryTypeCount && t < 64; t++)
             if (watch >> t & 1) top_up(c, t);
-        if (plat_xchg32(&H.drop, 0) && c)   // after the top-ups: a block they made goes too
+        if (c) top_up_uma(c);
+        if (plat_xchg32(&H.drop, 0) && c) {   // after the top-ups: a block they made goes too
             for (uint32_t t = 0; t < 64; t++) drop_anchor(c, t);
+            drop_uma_anchor(c);
+        }
         int stop = H.stop;
-        if (stop && (c = vk_ctx()))
+        if (stop && (c = vk_ctx())) {
             for (uint32_t t = 0; t < 64; t++) drop_anchor(c, t);
+            drop_uma_anchor(c);
+        }
         plat_mutex_unlock(&H.lock);
         if (stop) return;
     }
@@ -168,6 +317,7 @@ void vk_headroom_stop(void) {
     H.stop = 1;
     const VkCtx *c = vk_ctx();
     for (uint32_t t = 0; c && t < 64; t++) drop_anchor(c, t);
+    if (c) drop_uma_anchor(c);
     plat_mutex_unlock(&H.lock);
     plat_event_set(&H.ev);
 }

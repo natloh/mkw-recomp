@@ -49,7 +49,8 @@ void mem_thaw_regions_locked(uint64_t a, uint64_t n) { (void)a, (void)n; }
 int mem_marks_pending(uint64_t a, uint64_t n) { uint64_t p; return plat_mem_written(a, n, &p, 1, 0) != 0; }
 const RtGuestLayout *mem_layout(void) { static RtGuestLayout l; l.heap.base = BASE; return &l; }
 const char *cfg_get(const char *k) { (void)k; return NULL; }
-int rt_knob(const char *k, const char *d) { (void)k; return atoi(d); }
+// the BC-250 build has the spill off by default: on here, as with MKW_MEM_SPILL=1
+int rt_knob(const char *k, const char *d) { return strcmp(k, "MEM_SPILL") ? atoi(d) : 1; }
 void rt_log(const char *f, ...) { (void)f; }
 void rt_fatal(const char *f, ...) { va_list a; va_start(a, f); vprintf(f, a); exit(3); }
 int plat_exe_path(char *b, size_t n) { snprintf(b, n, "/tmp/x"); return 1; }

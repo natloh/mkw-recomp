@@ -662,9 +662,12 @@ uint64_t gfx_vsync_tick_ns(void);   // gfx_present.c: 1/MKW_LOGIC_HZ s, or locke
 uint64_t gfx_free_period_ns(void);   // gfx_present.c: an image at the cap of a free frame rate
 void gfx_vsync_presented(uint64_t now);   // gfx_present.c: the vsync thread may tick fast while images come
 int64_t gfx_pace_nudge_take(void);   // gfx_present.c: a move of the present phase to make, once
+// MKW_DYN_FPS (core/boot/game.c) paces by one period instead of the frame's interval: a frame of 2 steps that took
+// 20 ms presents after 20, which pays back the time behind.
 static uint64_t present_period(const win_t *o) {
     if (frame_free()) return gfx_free_period_ns() / (uint64_t)turbo_speed();
-    return (o->interval > 0 ? (uint64_t)o->interval : 1ull) * gfx_vsync_tick_ns() / (uint64_t)turbo_speed();
+    int dyn = frame_dyn_interval(), iv = dyn ? dyn : o->interval > 0 ? o->interval : 1;
+    return (uint64_t)iv * gfx_vsync_tick_ns() / (uint64_t)turbo_speed();
 }
 
 // MacNativeGames nvn_pace.h: the present slot is the previous slot plus one period. Early: wait for the slot. Late by

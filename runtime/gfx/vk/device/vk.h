@@ -449,6 +449,15 @@ void vram_log_now(void);                                  // the "mem: vram" rep
 const VmaDeviceMemoryCallbacks *vk_headroom_callbacks(void);
 #define VK_MEM_BLOCK (64ull << 20)   // VMA's shared blocks, on every card (vk_headroom.c); the texture pool has its own
 void vk_headroom_start(void);
+uint32_t vk_headroom_tid(void);   // the headroom thread's id, 0 before it runs
+// Spare device memory behind VMA (vk_mem_spare.c, MKW_VK_SPARE_MIB): VMA's vkAllocateMemory/vkFreeMemory ask here first.
+int vk_spare_alloc(VkDevice d, const VkMemoryAllocateInfo *info, VkDeviceMemory *mem);   // 1 served, 0 allocate, -1 fail
+void vk_spare_note(const VkMemoryAllocateInfo *info, VkDeviceMemory mem);                // VMA's allocation went through
+int vk_spare_free(VkDevice d, VkDeviceMemory mem);                                       // 1 kept or queued
+void vk_spare_start(void);
+const VmaVulkanFunctions *vk_vma_functions(void);   // vk_device.c: VMA's memory calls through the hooks above
+void vk_spare_stop(void);   // before vmaDestroyAllocator
+int vk_spare_on(void);
 void vk_tex_pool_stats(uint64_t *block_bytes, uint64_t *alloc_bytes);   // the pool's blocks and allocations (vk_tex_image.c)
 VmaPool vk_tex_pool_handle(uint32_t *type);   // the texture pool (NULL until made) and its memory type
 // Images that could not be made, since start: all, and the render targets of GPU-only pools among them (vk_tex_image.c).

@@ -52,6 +52,11 @@ static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllo
             if (p->sType == VK_STRUCTURE_TYPE_MEMORY_PRIORITY_ALLOCATE_INFO_EXT &&
                 ((const VkMemoryPriorityAllocateInfoEXT *)p)->priority <= 0.0f)
                 ((VkMemoryPriorityAllocateInfoEXT *)(uintptr_t)p)->priority = 0.5f;
+    // Spare memory (vk_mem_spare.c, blocks VMA freed earlier): handed out at once; on the headroom thread a miss fails,
+    // so no kernel compaction runs there while VMA holds the block vector's lock.
+    int sp = vk_spare_alloc(d, info, mem);
+    if (sp > 0) return VK_SUCCESS;
+    if (sp < 0) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     uint64_t t0 = plat_now_ns();
     VkResult r = vkAllocateMemory(d, info, cb, mem);
     int64_t dt = (int64_t)(plat_now_ns() - t0);
@@ -68,7 +73,21 @@ static VKAPI_ATTR VkResult VKAPI_CALL timed_alloc(VkDevice d, const VkMemoryAllo
                    "%.0f MiB in all so far)", info->allocationSize / 1048576.0, info->memoryTypeIndex, dt / 1e6,
                    plat_thread_id(), name, (long long)k, all / 1e6, bytes / 1048576.0);
     }
+    if (r == VK_SUCCESS) vk_spare_note(info, *mem);
     return r;
+}
+
+// VMA's vkFreeMemory: a block of a kind kept spare goes back to the spares, the rest is freed on the spare thread.
+static VKAPI_ATTR void VKAPI_CALL timed_free(VkDevice d, VkDeviceMemory mem, const VkAllocationCallbacks *cb) {
+    if (vk_spare_free(d, mem)) return;
+    vkFreeMemory(d, mem, cb);
+}
+
+// vkAllocateMemory and vkFreeMemory through the timing and spare memory above, for every VMA allocator of the device
+// (vk_astc.c's scratch one too); the rest from VMA's static imports.
+const VmaVulkanFunctions *vk_vma_functions(void) {
+    static const VmaVulkanFunctions vf = {.vkAllocateMemory = timed_alloc, .vkFreeMemory = timed_free};
+    return &vf;
 }
 
 static VKAPI_ATTR VkBool32 VKAPI_CALL debug_cb(VkDebugUtilsMessageSeverityFlagBitsEXT sev, VkDebugUtilsMessageTypeFlagsEXT type,
@@ -854,8 +873,7 @@ static int create_device(void) {
                                           (g_vk.has_memory_priority ? VMA_ALLOCATOR_CREATE_EXT_MEMORY_PRIORITY_BIT : 0),
                                  .preferredLargeHeapBlockSize = VK_MEM_BLOCK,
                                  .pDeviceMemoryCallbacks = vk_headroom_callbacks()};
-    static const VmaVulkanFunctions vf = {.vkAllocateMemory = timed_alloc};   // the rest from VMA's static imports
-    ai.pVulkanFunctions = &vf;
+    ai.pVulkanFunctions = vk_vma_functions();
     // MKW_GPU_MEM_LIMIT=<MiB>: a cap on what VMA allocates, split over the heaps by size. On an integrated GPU this
     // memory is system RAM outside the process's cgroup (run47: the global OOM killer took other applications), so
     // unset there it is 4096, what every scripted run sets (3072 makes the race black), or more with more RAM, plus the
@@ -955,6 +973,7 @@ static void destroy_all(void) {
     vk_headroom_stop();
     vk_sparse_shutdown();   // before the texture pool: tile blocks may be in its free space (vk_sparse.c)
     vk_tex_pool_stop();
+    vk_spare_stop();   // spares freed; VMA's last frees go to the driver
     if (g_vk.vma) vmaDestroyAllocator(g_vk.vma);
     if (g_vk.device) vkDestroyDevice(g_vk.device, NULL);
     vk_addr_report_stop(g_vk.instance);
@@ -1004,8 +1023,8 @@ int vk_init(void) {
     if (!g_ready) {
         memset(&g_vk, 0, sizeof g_vk);
         if (create_instance() && pick_device() && create_device())
-            g_ready = 1, vk_crumbs_init(), vk_headroom_start(), vk_tex_pool_start(), vk_mem_prio_start(), vk_tmp_device_init(),
-            vk_rfx_init(g_vk.low_latency2_spec), vk_al_init(), vk_pstate_init(g_vk.phys), vr_start();
+            g_ready = 1, vk_crumbs_init(), vk_headroom_start(), vk_spare_start(), vk_tex_pool_start(), vk_mem_prio_start(),
+            vk_tmp_device_init(), vk_rfx_init(g_vk.low_latency2_spec), vk_al_init(), vk_pstate_init(g_vk.phys), vr_start();
         else destroy_all();
     }
     int ok = g_ready;

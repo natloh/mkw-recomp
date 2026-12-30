@@ -830,6 +830,8 @@ static const CfgRow rows[] = {
     K("VK_RECORDER"),
     K("VK_RT_RESERVE"),
     K("VK_SHARED_LIMIT"),
+    K("VK_SPARE_AHEAD"),
+    K("VK_SPARE_MIB"),
     K("VK_SSBO_ALIGN"),
     K("VK_SUBGROUP"),
     K("VK_SUBGROUP_PIN_STAGES"),

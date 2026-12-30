@@ -48,7 +48,9 @@ typedef struct VmaAlloc *VmaAllocation;
 typedef uintptr_t VkPhysicalDevice, VkInstance;
 typedef void (*PFN_vkCmdPushDescriptorSetKHR)(void);
 typedef struct Vma { VkDevice dev; } *VmaAllocator;
-typedef struct { VkPhysicalDevice physicalDevice; VkDevice device; VkInstance instance; uint32_t vulkanApiVersion; } VmaAllocatorCreateInfo;
+typedef struct { int unused; } VmaVulkanFunctions;
+typedef struct { VkPhysicalDevice physicalDevice; VkDevice device; VkInstance instance; uint32_t vulkanApiVersion;
+                 const VmaVulkanFunctions *pVulkanFunctions; } VmaAllocatorCreateInfo;
 typedef struct { VkPhysicalDevice phys; VkDevice device; VkInstance instance; VmaAllocator vma; } VkCtx;
 #define VK_API_VERSION_1_3 0
 #define VK_SUCCESS 0
@@ -57,7 +59,11 @@ static VkCtx ctx;
 static int n_gone[64];   // how often each of the handles 100... was destroyed
 static void gone(uintptr_t h) { if (h >= 100 && h < 164) n_gone[h - 100]++; }
 static VkCtx *vk_ctx(void) { return &ctx; }
+// vk_device.c's: VMA's memory calls through the spare blocks
+static const VmaVulkanFunctions vma_fns;
+static const VmaVulkanFunctions *vk_vma_functions(void) { return &vma_fns; }
 static int vmaCreateAllocator(const VmaAllocatorCreateInfo *ai, VmaAllocator *out) {
+    if (ai->pVulkanFunctions != &vma_fns) exit(3);   // the scratch blocks freed here are spares too
     *out = malloc(sizeof **out), (*out)->dev = ai->device;
     return VK_SUCCESS;
 }

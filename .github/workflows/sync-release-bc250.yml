@@ -1,15 +1,20 @@
 name: Sync Upstream Release & Build BC-250
 
-# Every 6 hours: main is rebased onto adriadam10/mkw-recomp's main (this file stays the one commit on top), and when
+# Every 6 hours: main is rebased onto adriadam10/mkw-recomp's main (this file's commits stay on top), and when
 # upstream has a release with no <tag>-bc250 release here, bc250 is rebased onto that tag, tested, built as a Linux
-# x86-64 AppImage (-march=znver2) and released. A release that failed to build is tried again on the next run, from
+# x86-64 AppImage and released. A release that failed to build is tried again on the next run, from
 # whatever bc250 holds by then. By hand, "revision" 2 publishes <tag>-bc250.2: newer bc250 commits, same upstream tag.
+#
+# Early warning: once a day (and on every run by hand) bc250 is tried on upstream's main, before a release forces it,
+# and upstream's release.yml, whose build steps this file copies, is compared with the one they were copied from. Either
+# one fails that job alone (GitHub mails a failed run); the release jobs do not wait for it.
 #
 # Needs the SYNC_PAT secret (this repository only; Contents, Actions and Workflows read and write). Upstream's own
 # workflows are disabled here (Actions tab), release.yml above all: it would answer a v* tag with a draft of its own.
 on:
   schedule:
     - cron: "17 */6 * * *"
+    - cron: "43 14 * * *"   # the daily early warning
   workflow_dispatch:
     inputs:
       revision:
@@ -28,6 +33,8 @@ env:
   # vk_mem_alloc.h 3.4.0 and its sha256 (tools/build/README.md)
   VMA_URL: https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/VulkanMemoryAllocator/v3.4.0/include/vk_mem_alloc.h
   VMA_SHA256: 8487b7995ad3b263eb73bc5b9a77d71aa69b6bef5d58a715c02d2663afd81f1a
+  # upstream's .github/workflows/release.yml (git blob id) as of v0.1.29, the one the build job below follows
+  UPSTREAM_RELEASE_YML: db14d91f04bb9c3efdd6b870a5301b2a8813f91e
 
 jobs:
   sync:
@@ -102,6 +109,42 @@ jobs:
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
           echo "build=true" >> "$GITHUB_OUTPUT"
 
+  early-warning:
+    needs: sync
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '43 14 * * *'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Upstream's commits and tags
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch --tags upstream main
+      - name: bc250 still applies to upstream's main
+        run: |
+          old=$(git describe --tags --abbrev=0 --match 'v*' --exclude '*-bc250*' origin/bc250)
+          git checkout -q -B trial origin/bc250
+          if ! git rebase -q --onto upstream/main "$old"; then
+            files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+            git rebase --abort
+            echo "::error::bc250 will conflict with upstream's next release, first in: $files"
+            exit 1
+          fi
+          echo "bc250 applies to upstream's main."
+      - name: Upstream's release build is the one copied here
+        if: ${{ !cancelled() }}
+        run: |
+          now=$(git rev-parse upstream/main:.github/workflows/release.yml)
+          if [[ $now != "$UPSTREAM_RELEASE_YML" ]]; then
+            echo "::error::upstream's release.yml changed: compare it with the build job here, then set UPSTREAM_RELEASE_YML to $now"
+            exit 1
+          fi
+
   test:
     needs: sync
     if: needs.sync.outputs.build == 'true'
@@ -159,7 +202,7 @@ jobs:
       - name: VMA header
         run: |
           mkdir -p scratchpad/vma
-          curl -sSfL -o scratchpad/vma/vk_mem_alloc.h "$VMA_URL"
+          curl -sSfL --retry 5 --retry-all-errors -o scratchpad/vma/vk_mem_alloc.h "$VMA_URL"
           echo "$VMA_SHA256  scratchpad/vma/vk_mem_alloc.h" | sha256sum -c -
       - uses: actions/cache@v6
         with:
@@ -168,7 +211,7 @@ jobs:
       - name: Steam Runtime sysroot (glibc 2.31)
         run: uv run tools/build/sysroot.py
       - name: Runtime and launcher
-        run: uv run tools/build/build.py --dist --runtime-only --sysroot build/sysroot
+        run: uv run tools/build/build.py --dist --runtime-only --sysroot build/sysroot --pgo tools/pgo/mkw-100.profdata.zst
       - name: The BC-250 firmware guard is in the runtime
         run: grep -a -q "power firmware is asked nothing" build/dist/linux/mkw
       - uses: actions/cache@v6
@@ -178,8 +221,8 @@ jobs:
       - name: Setup tools
         run: |
           uv run tools/build/dist.py --target linux
-          test -s build/dist/linux/setup/pgo/mkw-180.profdata
-          test -s build/dist/linux/setup/pgo/mkw-190.profdata
+          # the profiles the player's setup compiles the game code with
+          for v in 100 180 190; do test -n "$(find build/dist/linux -name "mkw-$v.profdata.zst")"; done
       - name: AppImage, runtime and checksums
         run: |
           ver="${TAG#v}"
@@ -218,7 +261,7 @@ jobs:
           git fetch --tags "https://github.com/$UPSTREAM.git"
           {
             echo "BC-250 build of [$UPSTREAM $UPSTREAM_TAG](https://github.com/$UPSTREAM/releases/tag/$UPSTREAM_TAG)."
-            echo "Linux x86-64, built for Zen 2. No game files: set it up with your own dump."
+            echo "Linux x86-64. No game files: set it up with your own dump."
             echo
             echo "Changes on top of upstream:"
             git log --reverse --format='- %s' "$UPSTREAM_TAG..$SHA"

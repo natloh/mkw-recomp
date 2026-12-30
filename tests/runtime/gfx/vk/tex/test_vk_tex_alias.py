@@ -222,6 +222,7 @@ static int pre_failed;
 static uint64_t gpu_writes, recording = 40;
 static int small_pending;
 static void vk_texpre_reads_wait(void) { printf("reads wait\n"); }
+static void vk_texture_deswizzle_later(void) {}
 static int vk_texpre_failed(uint64_t t) { (void)t; return pre_failed; }
 static void upload_again(Tex *e) { printf("upload again %d\n", e->id); }
 static void make_fresh(Tex *e) { printf("fresh %d\n", e->id); }

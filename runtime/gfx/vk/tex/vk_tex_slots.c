@@ -353,13 +353,19 @@ uint32_t vk_texture_precheck_batch(const uint32_t *tids, int n) {
             }
         }
     }
+    // The deswizzles of the textures these slots make go to the texture workers in one job after the last
+    // (vk_tex_upload.c).
+    tex_up_later = 1;
     for (int j = 0; j < nslow; j++) {
         if (!vk_texture_checked(slow_ids[j], ep)) {
             vk_texture_by_id_locked(slow_ids[j], NULL, NULL);
             checked++;
         }
     }
-    vk_texture_unlock();
+    tex_up_later = 0;
+    unlock_slots();
+    if (nslow) vk_upload_settle();   // tex_lock held, as while an upload reads the storage
+    unlock();
     return checked;
 }
 

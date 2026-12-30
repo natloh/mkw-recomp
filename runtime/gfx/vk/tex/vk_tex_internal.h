@@ -255,6 +255,7 @@ void make_fresh(Tex *e);
 void make_fresh_snap(Tex *e);
 void upload_again(Tex *e);
 void upload_first(Tex *e);   // vk_tex_prefetch.c: a new entry's first upload, on the prefetch thread   // uploads a CPU-written entry from its storage now (its depth twin's first fill)
+extern _Thread_local int tex_up_later;   // uploads leave their deswizzles to vk_texture_deswizzle_later (vk.h)
 void expand_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 void shrink_rgb(int format, const uint8_t *src, uint8_t *dst, size_t n);
 int storage_rewritten(const Tex *e, uint32_t since, uint32_t *now);
